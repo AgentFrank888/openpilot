@@ -62,6 +62,10 @@ COMFORT_BRAKE = 1.75
 CRUISE_MIN_ACCEL = -1.2
 CRUISE_MAX_ACCEL = 1.6
 
+# Low-speed follow tuning: blend release-c3 toward TOP0971 behavior to reduce gap in stop-and-go
+LOW_SPEED_FOLLOW_BLEND_V = 8.3  # m/s (~30 km/h)
+
+
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.relaxed:
     return 1.5
@@ -390,8 +394,37 @@ class LongitudinalMpc:
   def update(self, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard, dynamic_follow=False, pitch_rad=0.0):
     # t_follow = get_T_FOLLOW(personality)
     v_ego = self.x0[1]
-    t_follow = get_T_FOLLOW(personality) if not dynamic_follow else get_dynamic_follow(v_ego, personality)
-    stop_distance = get_STOP_DISTANCE(personality)
+    # Base release-c3 settings
+    t_follow_rel = get_T_FOLLOW(personality)
+    t_follow_dyn_rel = get_dynamic_follow(v_ego, personality)
+    stop_distance_rel = get_STOP_DISTANCE(personality)
+
+    # TOP0971 settings (closer following at low speeds)
+    t_follow_top = {log.LongitudinalPersonality.relaxed: 1.8, log.LongitudinalPersonality.standard: 1.3, log.LongitudinalPersonality.aggressive: 0.9}[personality]
+    stop_distance_top = {log.LongitudinalPersonality.relaxed: 5.0, log.LongitudinalPersonality.standard: 4.5, log.LongitudinalPersonality.aggressive: 4.0}[personality]
+
+    # Dynamic follow from TOP0971 (Marc / cgw1968-5779)
+    if personality == log.LongitudinalPersonality.relaxed:
+      x_vel_top = [0.0, 5.0, 13.90, 20.0, 25.0, 40.0]
+      y_dist_top = [1.2, 1.2, 1.5, 1.8, 2.2, 2.2]
+    elif personality == log.LongitudinalPersonality.standard:
+      x_vel_top = [0.0, 5.0, 13.90, 20.0, 25.0, 40.0]
+      y_dist_top = [1.1, 1.1, 1.3, 1.45, 1.6, 1.6]
+    else:  # aggressive
+      x_vel_top = [0.0, 5.0, 12.00, 15.0, 20.0, 25.0, 40.0]
+      y_dist_top = [1.05, 1.10, 1.20, 1.20, 1.25, 1.25, 1.30]
+    t_follow_dyn_top = float(np.interp(v_ego, x_vel_top, y_dist_top))
+
+    # Choose base mode
+    t_follow = t_follow_rel if not dynamic_follow else t_follow_dyn_rel
+    stop_distance = stop_distance_rel
+
+    # Low-speed blend toward TOP0971 (reduces gap in stop-and-go)
+    if v_ego < LOW_SPEED_FOLLOW_BLEND_V:
+      f = (LOW_SPEED_FOLLOW_BLEND_V - v_ego) / LOW_SPEED_FOLLOW_BLEND_V
+      t_follow_target = t_follow_top if not dynamic_follow else t_follow_dyn_top
+      t_follow = (1.0 - f) * t_follow + f * t_follow_target
+      stop_distance = (1.0 - f) * stop_distance + f * stop_distance_top
     self.downhill = np.sin(pitch_rad) < -0.04
 
     if self.downhill:
